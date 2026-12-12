@@ -1,0 +1,263 @@
+theory TLS13_Handshake
+begin
+
+/*
+ * TLS 1.3 full (EC)DHE handshake, RFC 8446, Section 2.
+ *
+ * The model covers ClientHello / ServerHello key shares, the key schedule
+ * (handshake secret, traffic secrets, master secret), server
+ * CertificateVerify over the transcript hash, both Finished MACs and
+ * optional client authentication (CertificateRequest, client Certificate
+ * and CertificateVerify).
+ *
+ * Abstractions.
+ *  - HKDF-Extract / HKDF-Expand-Label are modelled as one free function
+ *    kdf(label, secret, context); the labels follow RFC 8446, Section 7.1.
+ *  - Handshake messages after ServerHello are sent in clear instead of
+ *    under the handshake traffic key. This only helps the attacker, so the
+ *    secrecy and authentication results carry over to the encrypted case.
+ *  - Certificates are modelled as the binding !Pk(A, pk(ltk)) created by
+ *    an honest CA; certificate parsing and chains are out of scope.
+ *  - Version and cipher suite negotiation, PSK, 0-RTT, HelloRetryRequest
+ *    and the record layer are out of scope.
+ */
+
+builtins: diffie-hellman, signing, hashing
+
+functions: kdf/3, mac/2
+
+/* ---------------- PKI and corruption ---------------- */
+
+rule Register_ltk:
+    [ Fr(~ltk) ]
+  --[ Register($A) ]->
+    [ !Ltk($A, ~ltk), !Pk($A, pk(~ltk)), Out(pk(~ltk)) ]
+
+rule Reveal_ltk:
+    [ !Ltk(A, ltk) ]
+  --[ Reveal(A) ]->
+    [ Out(ltk) ]
+
+/* Leaks the ephemeral DH exponent of a session (state reveal). */
+rule Reveal_eph:
+    [ !Eph(sid, e) ]
+  --[ RevealEph(sid) ]->
+    [ Out(e) ]
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+restriction Register_once:
+  "All A #i #j. Register(A) @i & Register(A) @j ==> #i = #j"
+
+/* ---------------- Client ---------------- */
+
+rule C1_ClientHello:
+    let X  = 'g' ^ ~ea
+        CH = <'client_hello', ~nc, X>
+    in
+    [ Fr(~nc), Fr(~ea) ]
+  --[ ClientStart($C, $S, ~nc) ]->
+    [ St_C1($C, $S, ~nc, ~ea), !Eph(~nc, ~ea), Out(CH) ]
+
+/*
+ * The client receives ServerHello .. server Finished. `req` is 'none' for a
+ * server-only handshake and 'certreq' when the server asks for a client
+ * certificate.
+ */
+rule C2_ServerFlight:
+    let X    = 'g' ^ ~ea
+        CH   = <'client_hello', ~nc, X>
+        SH   = <'server_hello', ns, Y>
+        dhe  = Y ^ ~ea
+        hs   = kdf('hs', dhe, 'derived')
+        cHTS = kdf('c_hs_traffic', hs, h(<CH, SH>))
+        sHTS = kdf('s_hs_traffic', hs, h(<CH, SH>))
+        T1   = <CH, SH, req, 'certificate', S, pkS>
+        T2   = <T1, 'cert_verify', cvS>
+        T3   = <T2, 'finished', finS>
+        ms   = kdf('ms', hs, 'derived')
+        cATS = kdf('c_ap_traffic', ms, h(T3))
+        sATS = kdf('s_ap_traffic', ms, h(T3))
+    in
+    [ St_C1(C, S, ~nc, ~ea), !Pk(S, pkS),
+      In(<SH, req, 'certificate', S, pkS, cvS, finS>) ]
+  --[ Eq(verify(cvS, <'TLS 1.3, server CertificateVerify', h(T1)>, pkS), true),
+      Eq(finS, mac(kdf('finished', sHTS, 'fin'), h(T2))) ]->
+    [ St_C2(C, S, ~nc, ~ea, req, T3, hs, cHTS, cATS, sATS) ]
+
+rule C3_ClientFinished_noauth:
+    let T3   = <<<<'client_hello', nc, X>, <'server_hello', ns, Y>, 'none', 'certificate', S, pkS>, 'cert_verify', cvS>, 'finished', finS>
+        finC = mac(kdf('finished', cHTS, 'fin'), h(T3))
+        keys = <cATS, sATS>
+        tr   = <nc, ns, X, Y>
+    in
+    [ St_C2(C, S, nc, ea, 'none', T3, hs, cHTS, cATS, sATS) ]
+  --[ ClientAccept(C, S, tr, keys),
+      ClientCommit(S, tr, keys),
+      ClientSecret(C, S, tr, cATS),
+      HonestPeer(S) ]->
+    [ Out(<'finished', finC>) ]
+
+rule C3_ClientFinished_auth:
+    let T3   = <<<<'client_hello', nc, X>, <'server_hello', ns, Y>, 'certreq', 'certificate', S, pkS>, 'cert_verify', cvS>, 'finished', finS>
+        T4   = <T3, 'certificate', C, pk(ltkC)>
+        cvC  = sign(<'TLS 1.3, client CertificateVerify', h(T4)>, ltkC)
+        T5   = <T4, 'cert_verify', cvC>
+        finC = mac(kdf('finished', cHTS, 'fin'), h(T5))
+        keys = <cATS, sATS>
+        tr   = <nc, ns, X, Y>
+    in
+    [ St_C2(C, S, nc, ea, 'certreq', T3, hs, cHTS, cATS, sATS), !Ltk(C, ltkC) ]
+  --[ ClientAccept(C, S, tr, keys),
+      ClientCommit(S, tr, keys),
+      ClientRunningAuth(C, S, tr, keys),
+      ClientSecret(C, S, tr, cATS),
+      HonestPeer(S) ]->
+    [ Out(<'certificate', C, pk(ltkC), cvC, 'finished', finC>) ]
+
+/* ---------------- Server ---------------- */
+
+rule S1_ServerFlight:
+    let Y    = 'g' ^ ~eb
+        CH   = <'client_hello', nc, X>
+        SH   = <'server_hello', ~ns, Y>
+        dhe  = X ^ ~eb
+        hs   = kdf('hs', dhe, 'derived')
+        cHTS = kdf('c_hs_traffic', hs, h(<CH, SH>))
+        sHTS = kdf('s_hs_traffic', hs, h(<CH, SH>))
+        T1   = <CH, SH, $req, 'certificate', $S, pk(ltkS)>
+        cvS  = sign(<'TLS 1.3, server CertificateVerify', h(T1)>, ltkS)
+        T2   = <T1, 'cert_verify', cvS>
+        finS = mac(kdf('finished', sHTS, 'fin'), h(T2))
+        T3   = <T2, 'finished', finS>
+        ms   = kdf('ms', hs, 'derived')
+        cATS = kdf('c_ap_traffic', ms, h(T3))
+        sATS = kdf('s_ap_traffic', ms, h(T3))
+        tr   = <nc, ~ns, X, Y>
+    in
+    [ In(CH), Fr(~ns), Fr(~eb), !Ltk($S, ltkS) ]
+  --[ ServerRunning($S, tr, <cATS, sATS>),
+      IsReq($req) ]->
+    [ St_S1($S, ~ns, ~eb, $req, T3, cHTS, cATS, sATS), !Eph(~ns, ~eb),
+      Out(<SH, $req, 'certificate', $S, pk(ltkS), cvS, finS>) ]
+
+/* Only two request modes exist. */
+restriction Request_modes:
+  "All r #i. IsReq(r) @i ==> r = 'none' | r = 'certreq'"
+
+rule S2_ClientFinished_noauth:
+    let T3 = <<<<'client_hello', nc, X>, <'server_hello', ns, Y>, 'none', 'certificate', S, pkS>, 'cert_verify', cvS>, 'finished', finS>
+        tr = <nc, ns, X, Y>
+    in
+    [ St_S1(S, ns, eb, 'none', T3, cHTS, cATS, sATS), In(<'finished', finC>) ]
+  --[ Eq(finC, mac(kdf('finished', cHTS, 'fin'), h(T3))),
+      ServerAccept(S, tr, <cATS, sATS>) ]->
+    [ ]
+
+rule S2_ClientFinished_auth:
+    let T3  = <<<<'client_hello', nc, X>, <'server_hello', ns, Y>, 'certreq', 'certificate', S, pkS>, 'cert_verify', cvS>, 'finished', finS>
+        T4  = <T3, 'certificate', C, pkC>
+        T5  = <T4, 'cert_verify', cvC>
+        tr  = <nc, ns, X, Y>
+    in
+    [ St_S1(S, ns, eb, 'certreq', T3, cHTS, cATS, sATS), !Pk(C, pkC),
+      In(<'certificate', C, pkC, cvC, 'finished', finC>) ]
+  --[ Eq(verify(cvC, <'TLS 1.3, client CertificateVerify', h(T4)>, pkC), true),
+      Eq(finC, mac(kdf('finished', cHTS, 'fin'), h(T5))),
+      ServerAccept(S, tr, <cATS, sATS>),
+      ServerCommitAuth(S, C, tr, <cATS, sATS>),
+      ServerSecret(S, C, tr, cATS),
+      HonestPeer(C) ]->
+    [ ]
+
+/* ---------------- Lemmas ---------------- */
+
+/* Sanity check. An honest server-only handshake can complete. */
+lemma executable_server_auth:
+  exists-trace
+  "Ex C S tr k #i #j.
+      ClientAccept(C, S, tr, k) @i & ServerAccept(S, tr, k) @j
+    & not (Ex A #r. Reveal(A) @r)
+    & not (Ex s #r. RevealEph(s) @r)"
+
+/* Sanity check. An honest mutually authenticated handshake can complete. */
+lemma executable_mutual_auth:
+  exists-trace
+  "Ex C S tr k #i #j.
+      ClientRunningAuth(C, S, tr, k) @i & ServerCommitAuth(S, C, tr, k) @j
+    & not (Ex A #r. Reveal(A) @r)
+    & not (Ex s #r. RevealEph(s) @r)"
+
+/*
+ * Forward secrecy of the client application traffic secret. The secret
+ * stays hidden even if both long-term keys leak after the handshake.
+ * It can only be broken by a server key leaked before the client accepts,
+ * or by a leaked ephemeral exponent of this client session or of the
+ * matching server session.
+ */
+lemma client_key_secrecy_pfs:
+  "All C S nc ns X Y k #i.
+      ClientSecret(C, S, <nc, ns, X, Y>, k) @i
+    ==> not (Ex #j. K(k) @j)
+      | (Ex #r. Reveal(S) @r & #r < #i)
+      | (Ex #r. RevealEph(nc) @r)
+      | (Ex #r. RevealEph(ns) @r)"
+
+/*
+ * Forward secrecy and KCI resistance for the server in mutually
+ * authenticated handshakes. The server's own long-term key is allowed to
+ * leak at any time.
+ */
+lemma server_key_secrecy_pfs_kci:
+  "All S C nc ns X Y k #i.
+      ServerSecret(S, C, <nc, ns, X, Y>, k) @i
+    ==> not (Ex #j. K(k) @j)
+      | (Ex #r. Reveal(C) @r & #r < #i)
+      | (Ex #r. RevealEph(nc) @r)
+      | (Ex #r. RevealEph(ns) @r)"
+
+/*
+ * Server authentication as injective agreement. When a client accepts with
+ * an uncorrupted server, that server ran the handshake with the same
+ * transcript (nonces and key shares) and derived the same traffic
+ * secrets, and no other client session accepted the same run.
+ */
+lemma server_authentication_injective:
+  "All S tr k #i.
+      ClientCommit(S, tr, k) @i
+    ==> (Ex #j. ServerRunning(S, tr, k) @j & #j < #i
+          & not (Ex #i2. ClientCommit(S, tr, k) @i2 & not (#i2 = #i)))
+      | (Ex #r. Reveal(S) @r & #r < #i)"
+
+/*
+ * Client authentication as injective agreement in mutually authenticated
+ * handshakes. KCI resistance, the server's own long-term key may be compromised.
+ */
+lemma client_authentication_injective:
+  "All S C tr k #i.
+      ServerCommitAuth(S, C, tr, k) @i
+    ==> (Ex #j. ClientRunningAuth(C, S, tr, k) @j & #j < #i
+          & not (Ex #i2. ServerCommitAuth(S, C, tr, k) @i2 & not (#i2 = #i)))
+      | (Ex #r. Reveal(C) @r & #r < #i)"
+
+/* ---------------- Expected attacks (sanity checks) ----------------
+ * These lemmas are meant to be FALSIFIED. They show that the attacker in
+ * the model is strong enough and that the guards in the lemmas above are
+ * necessary.
+ */
+
+/* Falsified. A server key leaked before the handshake lets the attacker
+ * impersonate the server and learn the client's traffic secret. */
+lemma attack_secrecy_without_corruption_guard:
+  "All C S tr k #i.
+      ClientSecret(C, S, tr, k) @i ==> not (Ex #j. K(k) @j)"
+
+/* Falsified. Without a client certificate the server has no guarantee
+ * about who is on the other side. */
+lemma attack_no_client_auth_in_server_only_mode:
+  "All S tr k #i.
+      ServerAccept(S, tr, k) @i
+    ==> (Ex C #j. ClientAccept(C, S, tr, k) @j)"
+
+end

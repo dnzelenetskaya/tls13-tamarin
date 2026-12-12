@@ -1,0 +1,8 @@
+  client_authentication_injective (all-traces): verified (18 steps)
+  server_authentication_injective (all-traces): verified (29 steps)
+  client_key_secrecy_pfs (all-traces): verified (33 steps)
+  server_key_secrecy_pfs_kci (all-traces): verified (30 steps)
+  attack_no_client_auth_in_server_only_mode (all-traces): falsified - found trace (16 steps)
+  executable_mutual_auth (exists-trace): verified (16 steps)
+  executable_server_auth (exists-trace): verified (14 steps)
+  attack_secrecy_without_corruption_guard (all-traces): falsified - found trace (32 steps)
